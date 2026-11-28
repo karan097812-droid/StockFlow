@@ -1,0 +1,29 @@
+{
+  "name": "stockflow-inventory-management",
+  "private": true,
+  "scripts": {
+    "dev": "python scripts/run-dev.py",
+    "dev:next": "next dev -H 127.0.0.1",
+    "build": "next build",
+    "start": "python scripts/run-production.py",
+    "start:next": "next start -H 127.0.0.1",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "16.4.6",
+    "react": "19.2.6",
+    "react-dom": "19.2.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/node": "22.19.15",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.4.6",
+    "postcss": "8.5.23",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3"
+  }
+}
