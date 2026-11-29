@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Money } from "@/components/currency";
 import {
   Banner,
@@ -271,11 +271,14 @@ function AdjustDialog({
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<{ payload: Record<string, unknown>; message: string } | null>(null);
+  const submitLock = useRef(false);
 
   const selected = products.find((p) => String(p.id) === productId) ?? null;
 
   const send = useCallback(
     async (payload: Record<string, unknown>) => {
+      if (submitLock.current) return;
+      submitLock.current = true;
       setSaving(true);
       setFormError(null);
       setErrors({});
@@ -301,6 +304,7 @@ function AdjustDialog({
         }
       } finally {
         setSaving(false);
+        submitLock.current = false;
       }
     },
     [onDone],

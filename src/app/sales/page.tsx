@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Money } from "@/components/currency";
 import {
   Banner,
@@ -314,6 +314,7 @@ function NewSale({ onDone }: { onDone: () => void }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const submitLock = useRef(false);
 
   const options = useMemo(() => products.data?.items ?? [], [products.data]);
   const byId = useMemo(() => new Map(options.map((p) => [String(p.id), p])), [options]);
@@ -336,6 +337,8 @@ function NewSale({ onDone }: { onDone: () => void }) {
   }, [lines]);
 
   const submit = useCallback(async () => {
+    if (submitLock.current) return;
+    submitLock.current = true;
     setSaving(true);
     setFormError(null);
     setErrors({});
@@ -368,6 +371,7 @@ function NewSale({ onDone }: { onDone: () => void }) {
       }
     } finally {
       setSaving(false);
+      submitLock.current = false;
     }
   }, [saleDate, reference, customerName, notes, lines, onDone]);
 
