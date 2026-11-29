@@ -28,6 +28,7 @@ from .models import (
 
 app = FastAPI(title="StockFlow API", version="1.0.0")
 MAX_BODY_BYTES = 1_000_000
+MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
 
 MOVEMENT_TYPES = [
     "PURCHASE",
@@ -112,7 +113,7 @@ def integer(value: Any, field: str, allow_zero: bool = True) -> int:
         bad(f"{field} must be a whole number.", fields={field: f"{field} must be a whole number."})
     if result < 0 or (not allow_zero and result == 0):
         bad(f"{field} must be {'positive' if not allow_zero else 'zero or greater'}.", fields={field: f"{field} must be valid."})
-    if result > 2_147_483_647:
+    if abs(result) > MAX_SQLITE_INTEGER:
         bad(f"{field} is too large.", fields={field: f"{field} is too large."})
     return result
 
@@ -131,7 +132,7 @@ def signed_integer(value: Any, field: str) -> int:
         bad(f"{field} must be a whole number.", fields={field: f"{field} must be a whole number."})
     if result == 0:
         bad(f"{field} cannot be zero.", fields={field: f"{field} cannot be zero."})
-    if abs(result) > 2_147_483_647:
+    if abs(result) > MAX_SQLITE_INTEGER:
         bad(f"{field} is too large.", fields={field: f"{field} is too large."})
     return result
 
@@ -157,6 +158,20 @@ def validate_date_range(from_value: str | None, to_value: str | None):
         range_to = iso_date(to_value, "End date")
         if range_from > range_to:
             bad("Start date cannot be after end date.", fields={"from": "Start date cannot be after end date."})
+
+
+def safe_multiply(left: int, right: int, field: str) -> int:
+    result = left * right
+    if abs(result) > MAX_SQLITE_INTEGER:
+        bad(f"{field} is too large.", fields={field: f"{field} is too large."})
+    return result
+
+
+def safe_add(left: int, right: int, field: str) -> int:
+    result = left + right
+    if abs(result) > MAX_SQLITE_INTEGER:
+        bad(f"{field} is too large.", fields={field: f"{field} is too large."})
+    return result
 
 
 def dt(value: datetime | None) -> str | None:
@@ -511,6 +526,9 @@ def add_movement(db: Session, product: Product, movement_type: str, quantity_cha
     after = before + quantity_change
     if after < 0:
         bad("This operation would make stock negative.")
+    if after > MAX_SQLITE_INTEGER:
+        bad("The resulting stock quantity is too large.")
+    movement_total = safe_multiply(abs(quantity_change), unit_cost, "Movement total")
     values: dict[str, Any] = {"current_quantity": after, "updated_at": datetime.utcnow()}
     if average_cost is not None:
         values["average_cost"] = average_cost
@@ -527,7 +545,7 @@ def add_movement(db: Session, product: Product, movement_type: str, quantity_cha
     movement = StockMovement(
         product_id=product.id, movement_type=movement_type, quantity_change=quantity_change,
         quantity_before=before, quantity_after=after, unit_cost=unit_cost,
-        total_cost=abs(quantity_change) * unit_cost, reference_type=reference_type,
+        total_cost=movement_total, reference_type=reference_type,
         reference_id=reference_id, reference=reference, notes=notes,
     )
     product.current_quantity = after
@@ -611,7 +629,7 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
                 bad("Product not found or is archived.", 404)
             quantity = integer(line.get("quantity"), "Quantity", allow_zero=False)
             unit_cost = integer(line.get("unitCost"), "Unit cost")
-            line_total = quantity * unit_cost
+            line_total = safe_multiply(quantity, unit_cost, "Purchase line total")
             db.add(PurchaseItem(purchase_id=purchase.id, product_id=product.id, quantity=quantity,
                                 unit_cost=unit_cost, line_total=line_total))
             old_quantity = product.current_quantity
@@ -620,7 +638,7 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
             add_movement(db, product, "PURCHASE", quantity, unit_cost, "purchase",
                          purchase.purchase_reference, purchase.notes, purchase.id,
                          average_cost=new_average_cost, purchase_cost=unit_cost)
-            total += line_total
+            total = safe_add(total, line_total, "Purchase total")
         purchase.total_cost = total
         db.commit()
     except Exception:
@@ -716,16 +734,16 @@ def create_sale(payload: dict[str, Any], db: Session = Depends(get_db)):
                     {"quantity": f"Only {product.current_quantity} units are available."})
             selling_price = integer(line.get("sellingPrice", product.selling_price), "Selling price")
             unit_cost = product.average_cost
-            line_revenue = quantity * selling_price
-            line_cost = quantity * unit_cost
-            line_profit = line_revenue - line_cost
+            line_revenue = safe_multiply(quantity, selling_price, "Sale line revenue")
+            line_cost = safe_multiply(quantity, unit_cost, "Sale line cost")
+            line_profit = safe_add(line_revenue, -line_cost, "Sale line profit")
             db.add(SaleItem(sale_id=sale.id, product_id=product.id, quantity=quantity,
                             selling_price=selling_price, unit_cost_at_sale=unit_cost,
                             line_revenue=line_revenue, line_cost=line_cost, line_profit=line_profit))
             add_movement(db, product, "SALE", -quantity, unit_cost, "sale",
                          sale.sale_reference, sale.notes, sale.id)
-            revenue += line_revenue
-            cost += line_cost
+            revenue = safe_add(revenue, line_revenue, "Sale revenue")
+            cost = safe_add(cost, line_cost, "Sale cost")
         sale.total_revenue = revenue
         sale.total_cost = cost
         sale.gross_profit = revenue - cost
@@ -804,6 +822,7 @@ def list_movements(productId: int | None = None, type: str | None = None, q: str
 
 @app.post("/api/movements/adjust")
 def adjust_movement(payload: dict[str, Any], db: Session = Depends(get_db)):
+    """Explicitly signed stock corrections override direction; unsigned values use it."""
     product_id = integer(payload.get("productId"), "Product", allow_zero=False)
     product = db.get(Product, product_id)
     if not product or not product.active:
@@ -823,24 +842,50 @@ def adjust_movement(payload: dict[str, Any], db: Session = Depends(get_db)):
         bad("Invalid movement type.")
     if "quantity" not in payload:
         bad("Quantity is required.")
+    if "direction" in payload and payload.get("direction") is not None:
+        direction = str(payload.get("direction")).strip().lower()
+        if direction not in ("in", "out"):
+            bad("Invalid direction.", fields={"direction": "Direction must be 'in' or 'out'."})
+    else:
+        direction = None
     raw_quantity = payload.get("quantity")
-    if isinstance(raw_quantity, str) and raw_quantity.strip().lstrip("-").isdigit():
-        change = signed_integer(raw_quantity, "Quantity")
+    if isinstance(raw_quantity, str):
+        raw_text = raw_quantity.strip()
+        if raw_text.startswith("-") or raw_text.startswith("+"):
+            change = signed_integer(raw_text, "Quantity")
+            explicit_signed = True
+        else:
+            quantity = integer(raw_quantity, "Quantity", allow_zero=False)
+            change = quantity
+            explicit_signed = False
+    elif isinstance(raw_quantity, (int, float)) and not isinstance(raw_quantity, bool):
+        if isinstance(raw_quantity, float) and not raw_quantity.is_integer():
+            bad("Quantity must be a whole number.", fields={"quantity": "Quantity must be a whole number."})
+        if raw_quantity < 0:
+            change = signed_integer(raw_quantity, "Quantity")
+            explicit_signed = True
+        else:
+            quantity = integer(raw_quantity, "Quantity", allow_zero=False)
+            change = quantity
+            explicit_signed = False
     else:
         quantity = integer(raw_quantity, "Quantity", allow_zero=False)
-        direction = str(payload.get("direction") or "out").lower()
-        if movement_type == "STOCK_CORRECTION" and direction == "in":
-            change = quantity
-        elif movement_type == "STOCK_CORRECTION" and direction == "out":
+        explicit_signed = False
+    if movement_type == "STOCK_CORRECTION":
+        if explicit_signed:
+            change = -abs(change)
+            if isinstance(raw_quantity, str) and raw_quantity.strip().startswith("+"):
+                change = abs(change)
+        elif direction == "out":
             change = -quantity
-        elif movement_type == "CUSTOMER_RETURN":
+        elif direction == "in":
             change = quantity
         else:
-            change = -quantity
-    if movement_type == "CUSTOMER_RETURN" and change < 0:
+            change = quantity
+    elif movement_type == "CUSTOMER_RETURN":
         change = abs(change)
-    elif movement_type == "RETURN_TO_SUPPLIER" and change > 0:
-        change = -change
+    else:
+        change = -abs(change)
     reason_text = text(reason, "Reason", required=False, max_length=300)
     notes = text(payload.get("notes"), "Notes", required=False, max_length=300)
     combined_notes = reason_text or notes or None
@@ -995,6 +1040,8 @@ def load_demo(db: Session = Depends(get_db)):
     demo_setting = db.query(Setting).filter_by(key="demo_data").first()
     if demo_setting:
         demo_setting.value = "true"
+    else:
+        db.add(Setting(key="demo_data", value="true"))
     for i, product in enumerate(products):
         opening = 20 + i
         add_movement(db, product, "STOCK_CORRECTION", opening, product.purchase_cost,
@@ -1009,6 +1056,8 @@ def reset_demo(db: Session = Depends(get_db)):
     demo_setting = db.query(Setting).filter_by(key="demo_data").first()
     if not demo_setting or demo_setting.value != "true":
         bad("Reset is only available for a demo database.", 409)
+    if db.query(Purchase).count() or db.query(Sale).count():
+        bad("Demo reset is not available after purchase or sale transactions are recorded.", 409)
     for model in (SaleItem, Sale, PurchaseItem, Purchase, StockMovement, Product, Supplier, Category):
         db.query(model).delete(synchronize_session=False)
     demo_setting.value = "false"
@@ -1029,6 +1078,7 @@ def reports(type: str = "inventory", format: str | None = None,
         bad("Unknown report type.")
     if type == "inventory":
         query = db.query(Product)
+        query = query.filter(Product.active.is_(True))
         if categoryId:
             query = query.filter(Product.category_id == categoryId)
         if supplierId:
