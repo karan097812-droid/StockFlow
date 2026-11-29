@@ -341,6 +341,7 @@ function AdjustDialog({
                 value={productId}
                 onChange={(e) => setProductId(e.target.value)}
                 invalid={Boolean(errors.productId)}
+                autoFocus
               >
                 <option value="">— Choose product —</option>
                 {products.map((p) => (

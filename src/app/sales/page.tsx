@@ -306,8 +306,7 @@ function History({ onNew }: { onNew: () => void }) {
 function NewSale({ onDone }: { onDone: () => void }) {
   const products = useApi<{ items: StockItem[] }>("/api/sales?view=stock");
 
-  const [saleDate, setSaleDate] = useState("");
-  useEffect(() => setSaleDate(today()), []);
+  const [saleDate, setSaleDate] = useState(today);
   const [reference, setReference] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [notes, setNotes] = useState("");
@@ -316,7 +315,7 @@ function NewSale({ onDone }: { onDone: () => void }) {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const options = products.data?.items ?? [];
+  const options = useMemo(() => products.data?.items ?? [], [products.data]);
   const byId = useMemo(() => new Map(options.map((p) => [String(p.id), p])), [options]);
 
   const updateLine = (index: number, patch: Partial<Line>) =>
@@ -388,6 +387,7 @@ function NewSale({ onDone }: { onDone: () => void }) {
                 value={saleDate}
                 onChange={(e) => setSaleDate(e.target.value)}
                 invalid={Boolean(errors.saleDate)}
+                autoFocus
               />
             </Field>
             <Field label="Reference" error={errors.saleReference} hint="Leave empty to generate one">

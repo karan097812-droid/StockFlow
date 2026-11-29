@@ -41,7 +41,7 @@ export default function SettingsPage() {
     try {
       const updated = await apiSend<Settings>("PUT", "/api/settings", {
         shop_name: values.shop_name,
-        currency: values.currency,
+        currency_symbol: values.currency_symbol ?? values.currency,
         address: values.address,
         phone: values.phone,
       });
@@ -101,8 +101,8 @@ export default function SettingsPage() {
                     hint="Used across the app, e.g. Rs."
                   >
                     <Input
-                      value={values.currency ?? ""}
-                      onChange={(e) => setForm({ ...values, currency: e.target.value })}
+                      value={values.currency_symbol ?? values.currency ?? ""}
+                      onChange={(e) => setForm({ ...values, currency_symbol: e.target.value })}
                       invalid={Boolean(errors.currency)}
                       style={{ maxWidth: 140 }}
                     />

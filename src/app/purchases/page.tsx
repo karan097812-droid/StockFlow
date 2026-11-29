@@ -291,8 +291,7 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
   const suppliers = useApi<{ items: Supplier[] }>("/api/suppliers?pageSize=100&status=active");
 
   const [supplierId, setSupplierId] = useState("");
-  const [purchaseDate, setPurchaseDate] = useState("");
-  useEffect(() => setPurchaseDate(today()), []);
+  const [purchaseDate, setPurchaseDate] = useState(today);
   const [reference, setReference] = useState("");
   const [paymentStatus, setPaymentStatus] = useState("unpaid");
   const [notes, setNotes] = useState("");
@@ -302,7 +301,7 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
   const [saving, setSaving] = useState(false);
   const [success, setSuccess] = useState<{ reference: string; total: number } | null>(null);
 
-  const options = products.data?.items ?? [];
+  const options = useMemo(() => products.data?.items ?? [], [products.data]);
   const stockById = useMemo(() => new Map(options.map((p) => [String(p.id), p])), [options]);
 
   const updateLine = (index: number, patch: Partial<Line>) => {
@@ -379,7 +378,12 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
           {formError && <div style={{ marginBottom: 12 }}><Banner kind="error">{formError}</Banner></div>}
           <div className="form-grid-3">
             <Field label="Supplier" error={errors.supplierId}>
-              <Select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} invalid={Boolean(errors.supplierId)}>
+              <Select
+                value={supplierId}
+                onChange={(e) => setSupplierId(e.target.value)}
+                invalid={Boolean(errors.supplierId)}
+                autoFocus
+              >
                 <option value="">— No supplier —</option>
                 {(suppliers.data?.items ?? []).map((s) => (
                   <option key={s.id} value={String(s.id)}>

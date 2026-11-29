@@ -101,14 +101,9 @@ function dateTime(value: string): string {
 export default function DashboardPage() {
   // Dates are applied after mount so the server-rendered HTML and the first
   // client render always agree (no hydration mismatch when the day changes).
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [from, setFrom] = useState(monthStart);
+  const [to, setTo] = useState(monthEnd);
   const [applied, setApplied] = useState<{ from: string; to: string } | null>(null);
-
-  useEffect(() => {
-    setFrom(monthStart());
-    setTo(monthEnd());
-  }, []);
 
   const path = useMemo(
     () => (applied ? `/api/dashboard${qs(applied)}` : "/api/dashboard"),

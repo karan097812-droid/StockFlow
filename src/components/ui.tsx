@@ -91,11 +91,13 @@ export function Field({
 
 type InputProps = React.InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean };
 
-export function Input({ invalid, className, ...rest }: InputProps) {
+export function Input({ invalid, className, autoFocus, ...rest }: InputProps) {
   return (
     <input
       className={cx("input", className)}
       aria-invalid={invalid ? "true" : undefined}
+      autoFocus={autoFocus}
+      data-autofocus={autoFocus ? "true" : undefined}
       {...rest}
     />
   );
@@ -103,9 +105,15 @@ export function Input({ invalid, className, ...rest }: InputProps) {
 
 type SelectProps = React.SelectHTMLAttributes<HTMLSelectElement> & { invalid?: boolean };
 
-export function Select({ invalid, className, children, ...rest }: SelectProps) {
+export function Select({ invalid, className, children, autoFocus, ...rest }: SelectProps) {
   return (
-    <select className={cx("select", className)} aria-invalid={invalid ? "true" : undefined} {...rest}>
+    <select
+      className={cx("select", className)}
+      aria-invalid={invalid ? "true" : undefined}
+      autoFocus={autoFocus}
+      data-autofocus={autoFocus ? "true" : undefined}
+      {...rest}
+    >
       {children}
     </select>
   );
@@ -113,11 +121,13 @@ export function Select({ invalid, className, children, ...rest }: SelectProps) {
 
 type TextAreaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & { invalid?: boolean };
 
-export function Textarea({ invalid, className, ...rest }: TextAreaProps) {
+export function Textarea({ invalid, className, autoFocus, ...rest }: TextAreaProps) {
   return (
     <textarea
       className={cx("textarea", className)}
       aria-invalid={invalid ? "true" : undefined}
+      autoFocus={autoFocus}
+      data-autofocus={autoFocus ? "true" : undefined}
       {...rest}
     />
   );
@@ -135,24 +145,14 @@ export function SearchBox({
   placeholder?: string;
   width?: number;
 }) {
-  const [local, setLocal] = useState(value);
-
-  useEffect(() => setLocal(value), [value]);
-
-  useEffect(() => {
-    if (local === value) return;
-    const id = setTimeout(() => onChange(local), 300);
-    return () => clearTimeout(id);
-  }, [local, value, onChange]);
-
   return (
     <Input
       type="search"
-      value={local}
+      value={value}
       placeholder={placeholder}
       aria-label={placeholder}
       style={width ? { width } : undefined}
-      onChange={(e) => setLocal(e.target.value)}
+      onChange={(e) => onChange(e.target.value)}
     />
   );
 }
@@ -250,13 +250,21 @@ export function Dialog({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    ref.current?.focus();
+    const initialFocus = Array.from(
+      ref.current?.querySelectorAll<HTMLElement>('[data-autofocus]:not(:disabled):not([type="hidden"])') ?? [],
+    ).find((element) => element.getClientRects().length > 0);
+    (initialFocus ?? ref.current)?.focus({ preventScroll: true });
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", onKey);
     document.body.style.overflow = "hidden";
@@ -265,7 +273,7 @@ export function Dialog({
       document.body.style.overflow = "";
       previous?.focus?.();
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div

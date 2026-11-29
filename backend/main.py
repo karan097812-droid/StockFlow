@@ -3,7 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import secrets
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -71,11 +71,33 @@ def text(value: Any, field: str, required: bool = True, max_length: int = 160) -
 def integer(value: Any, field: str, allow_zero: bool = True) -> int:
     try:
         result = int(value)
+        if isinstance(value, bool):
+            raise ValueError
     except (TypeError, ValueError):
         bad(f"{field} must be a whole number.", fields={field: f"{field} must be a whole number."})
     if result < 0 or (not allow_zero and result == 0):
         bad(f"{field} must be {'positive' if not allow_zero else 'zero or greater'}.", fields={field: f"{field} must be valid."})
     return result
+
+
+def signed_integer(value: Any, field: str) -> int:
+    try:
+        result = int(value)
+        if isinstance(value, bool):
+            raise ValueError
+    except (TypeError, ValueError):
+        bad(f"{field} must be a whole number.", fields={field: f"{field} must be a whole number."})
+    if result == 0:
+        bad(f"{field} cannot be zero.", fields={field: f"{field} cannot be zero."})
+    return result
+
+
+def weighted_average_cost(before_quantity: int, before_cost: int, added_quantity: int, added_cost: int) -> int:
+    denominator = before_quantity + added_quantity
+    if denominator <= 0:
+        return 0
+    numerator = (before_quantity * before_cost) + (added_quantity * added_cost)
+    return (numerator * 2 + denominator) // (denominator * 2)
 
 
 def iso_date(value: Any, field: str = "Date") -> date:
@@ -330,12 +352,23 @@ def create_product(payload: dict[str, Any], db: Session = Depends(get_db)):
     selling_price = integer(payload.get("sellingPrice", 0), "Selling price")
     minimum_stock = integer(payload.get("minimumStock", 0), "Minimum stock")
     opening = integer(payload.get("openingQuantity", 0), "Opening quantity")
+    category_id = payload.get("categoryId") or None
+    supplier_id = payload.get("supplierId") or None
+    try:
+        category_id = int(category_id) if category_id is not None else None
+        supplier_id = int(supplier_id) if supplier_id is not None else None
+    except (TypeError, ValueError):
+        bad("Invalid category or supplier.")
+    if category_id is not None and not db.get(Category, category_id):
+        bad("Category not found.", 404)
+    if supplier_id is not None and not db.get(Supplier, supplier_id):
+        bad("Supplier not found.", 404)
     product = Product(
         sku=sku, name=name, barcode=text(payload.get("barcode"), "Barcode", required=False, max_length=80) or None,
         unit=text(payload.get("unit"), "Unit", required=False, max_length=40) or "pieces",
         description=text(payload.get("description"), "Description", required=False),
         purchase_cost=purchase_cost, selling_price=selling_price, minimum_stock=minimum_stock,
-        category_id=payload.get("categoryId") or None, supplier_id=payload.get("supplierId") or None,
+        category_id=category_id, supplier_id=supplier_id,
         current_quantity=0, average_cost=0, active=True,
     )
     db.add(product)
@@ -380,8 +413,19 @@ def update_product(product_id: int, payload: dict[str, Any], db: Session = Depen
     product.purchase_cost = integer(payload.get("purchaseCost", 0), "Purchase cost")
     product.selling_price = integer(payload.get("sellingPrice", 0), "Selling price")
     product.minimum_stock = integer(payload.get("minimumStock", 0), "Minimum stock")
-    product.category_id = payload.get("categoryId") or None
-    product.supplier_id = payload.get("supplierId") or None
+    category_id = payload.get("categoryId") or None
+    supplier_id = payload.get("supplierId") or None
+    try:
+        category_id = int(category_id) if category_id is not None else None
+        supplier_id = int(supplier_id) if supplier_id is not None else None
+    except (TypeError, ValueError):
+        bad("Invalid category or supplier.")
+    if category_id is not None and not db.get(Category, category_id):
+        bad("Category not found.", 404)
+    if supplier_id is not None and not db.get(Supplier, supplier_id):
+        bad("Supplier not found.", 404)
+    product.category_id = category_id
+    product.supplier_id = supplier_id
     product.updated_at = datetime.utcnow()
     db.commit()
     return ok({"id": product_id})
@@ -452,25 +496,40 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
     if not isinstance(lines, list) or not lines:
         bad("At least one purchase line is required.", fields={"items": "At least one purchase line is required."})
     supplier_id = payload.get("supplierId") or None
-    if supplier_id and not db.get(Supplier, int(supplier_id)):
+    try:
+        supplier_id = int(supplier_id) if supplier_id is not None else None
+    except (TypeError, ValueError):
+        bad("Supplier not found.", 404)
+    if supplier_id is not None and not db.get(Supplier, supplier_id):
         bad("Supplier not found.", 404)
     reference = text(payload.get("purchaseReference") or payload.get("reference"), "Purchase reference", required=False, max_length=100)
     if not reference:
         reference = f"PO-{datetime.utcnow().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
     if db.query(Purchase).filter(Purchase.purchase_reference == reference).first():
         bad("Purchase reference already exists.", 409, {"purchaseReference": "Purchase reference already exists."})
+    payment_status = text(payload.get("paymentStatus"), "Payment status", required=False, max_length=20) or "unpaid"
+    if payment_status not in ("unpaid", "partial", "paid"):
+        bad("Invalid payment status.", fields={"paymentStatus": "Invalid payment status."})
     purchase = Purchase(
         purchase_reference=reference, supplier_id=supplier_id,
         purchase_date=iso_date(payload.get("purchaseDate"), "Purchase date"),
-        payment_status=text(payload.get("paymentStatus"), "Payment status", required=False, max_length=20) or "unpaid",
+        payment_status=payment_status,
         notes=text(payload.get("notes"), "Notes", required=False),
     )
     db.add(purchase)
     db.flush()
     total = 0
     try:
+        seen_product_ids: set[int] = set()
         for line in lines:
-            product = db.get(Product, int(line.get("productId")))
+            try:
+                product_id = int(line.get("productId"))
+            except (TypeError, ValueError):
+                bad("Choose a valid product.", fields={"items": "Choose a valid product."})
+            if product_id in seen_product_ids:
+                bad("Duplicate product in purchase.", 409, fields={"items": "Duplicate product in purchase."})
+            seen_product_ids.add(product_id)
+            product = db.get(Product, product_id)
             if not product or not product.active:
                 bad("Product not found or is archived.", 404)
             quantity = integer(line.get("quantity"), "Quantity", allow_zero=False)
@@ -480,7 +539,7 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
                                 unit_cost=unit_cost, line_total=line_total))
             old_quantity = product.current_quantity
             old_cost = product.average_cost
-            product.average_cost = ((old_quantity * old_cost) + (quantity * unit_cost)) // (old_quantity + quantity)
+            product.average_cost = weighted_average_cost(old_quantity, old_cost, quantity, unit_cost)
             product.purchase_cost = unit_cost
             add_movement(db, product, "PURCHASE", quantity, unit_cost, "purchase",
                          purchase.purchase_reference, purchase.notes, purchase.id)
@@ -562,8 +621,16 @@ def create_sale(payload: dict[str, Any], db: Session = Depends(get_db)):
     db.flush()
     revenue = cost = 0
     try:
+        seen_product_ids: set[int] = set()
         for line in lines:
-            product = db.get(Product, int(line.get("productId")))
+            try:
+                product_id = int(line.get("productId"))
+            except (TypeError, ValueError):
+                bad("Choose a valid product.", fields={"items": "Choose a valid product."})
+            if product_id in seen_product_ids:
+                bad("Duplicate product in sale.", 409, fields={"items": "Duplicate product in sale."})
+            seen_product_ids.add(product_id)
+            product = db.get(Product, product_id)
             if not product or not product.active:
                 bad("Product not found or is archived.", 404)
             quantity = integer(line.get("quantity"), "Quantity", allow_zero=False)
@@ -659,25 +726,51 @@ def list_movements(productId: int | None = None, type: str | None = None, q: str
 
 @app.post("/api/movements/adjust")
 def adjust_movement(payload: dict[str, Any], db: Session = Depends(get_db)):
-    product = db.get(Product, int(payload.get("productId")))
+    try:
+        product_id = int(payload.get("productId"))
+    except (TypeError, ValueError):
+        bad("Choose a valid product.", 400, {"productId": "Choose a valid product."})
+    product = db.get(Product, product_id)
     if not product or not product.active:
         bad("Product not found or is archived.", 404)
-    movement_type = str(payload.get("movementType") or "").upper()
+    reason = str(payload.get("reason") or "").strip()
+    reason_types = {
+        "Damaged": "DAMAGE",
+        "Lost": "LOSS",
+        "Expired": "LOSS",
+        "Internal use": "INTERNAL_USE",
+        "Stock count correction": "STOCK_CORRECTION",
+        "Return to supplier": "RETURN_TO_SUPPLIER",
+        "Other": "STOCK_CORRECTION",
+    }
+    movement_type = str(payload.get("movementType") or reason_types.get(reason, "")).upper()
     if movement_type not in MOVEMENT_TYPES or movement_type in ("PURCHASE", "SALE"):
         bad("Invalid movement type.")
-    quantity = integer(payload.get("quantity"), "Quantity", allow_zero=False)
-    direction = str(payload.get("direction") or "out").lower()
-    if movement_type == "STOCK_CORRECTION" and direction == "in":
-        change = quantity
-    elif movement_type == "STOCK_CORRECTION" and direction == "out":
-        change = -quantity
-    elif movement_type == "CUSTOMER_RETURN":
-        change = quantity
+    if "quantity" not in payload:
+        bad("Quantity is required.")
+    raw_quantity = payload.get("quantity")
+    if isinstance(raw_quantity, str) and raw_quantity.strip().lstrip("-").isdigit():
+        change = signed_integer(raw_quantity, "Quantity")
     else:
-        change = -quantity
-    reason = text(payload.get("reason"), "Reason", required=False, max_length=300)
+        quantity = integer(raw_quantity, "Quantity", allow_zero=False)
+        direction = str(payload.get("direction") or "out").lower()
+        if movement_type == "STOCK_CORRECTION" and direction == "in":
+            change = quantity
+        elif movement_type == "STOCK_CORRECTION" and direction == "out":
+            change = -quantity
+        elif movement_type == "CUSTOMER_RETURN":
+            change = quantity
+        else:
+            change = -quantity
+    if movement_type == "CUSTOMER_RETURN" and change < 0:
+        change = abs(change)
+    elif movement_type == "RETURN_TO_SUPPLIER" and change > 0:
+        change = -change
+    reason_text = text(reason, "Reason", required=False, max_length=300)
     notes = text(payload.get("notes"), "Notes", required=False, max_length=300)
-    combined_notes = reason or notes or None
+    combined_notes = reason_text or notes or None
+    if not combined_notes:
+        bad("Reason is required.", fields={"reason": "Choose a reason for the adjustment."})
     try:
         add_movement(db, product, movement_type, change, product.average_cost,
                      "adjustment", payload.get("reference"), combined_notes)
@@ -729,6 +822,25 @@ def dashboard(from_: str | None = Query(None, alias="from"), to: str | None = No
         "suggested": max(p.minimum_stock * 2 - p.current_quantity, 0),
         "supplierName": p.supplier.name if p.supplier else None,
     } for p in active if p.current_quantity <= p.minimum_stock]
+    monthly = []
+    month_cursor = range_from.replace(day=1)
+    month_limit = 24
+    while month_cursor <= range_to and month_limit:
+        if month_cursor.month == 12:
+            next_month = month_cursor.replace(year=month_cursor.year + 1, month=1)
+        else:
+            next_month = month_cursor.replace(month=month_cursor.month + 1)
+        month_end = next_month - timedelta(days=1)
+        month_sales = [s for s in sales if month_cursor <= s.sale_date <= month_end]
+        month_purchases = [p for p in purchases if month_cursor <= p.purchase_date <= month_end]
+        monthly.append({
+            "month": month_cursor.strftime("%Y-%m"),
+            "purchases": sum(p.total_cost for p in month_purchases),
+            "sales": sum(s.total_revenue for s in month_sales),
+            "profit": sum(s.gross_profit for s in month_sales),
+        })
+        month_cursor = next_month
+        month_limit -= 1
     recent = [{
         "id": m.id, "movementType": m.movement_type, "quantityChange": m.quantity_change,
         "quantityBefore": m.quantity_before, "quantityAfter": m.quantity_after,
@@ -747,7 +859,7 @@ def dashboard(from_: str | None = Query(None, alias="from"), to: str | None = No
             "salesRevenue": sales_revenue, "salesCount": len(sales),
             "cogs": cogs, "grossProfit": gross_profit,
         },
-        "monthly": [],
+        "monthly": monthly,
         "categories": category_rows,
         "topSellers": top_sellers,
         "replenishment": replenishment,
@@ -765,8 +877,9 @@ def get_settings(db: Session = Depends(get_db)):
 def update_settings(payload: dict[str, Any], db: Session = Depends(get_db)):
     fields = ("shop_name", "currency_symbol", "address", "phone")
     for key in fields:
-        if key in payload:
-            value = str(payload[key]).strip()
+        payload_key = "currency" if key == "currency_symbol" else key
+        if key in payload or payload_key in payload:
+            value = str(payload[key] if key in payload else payload[payload_key]).strip()
             setting = db.query(Setting).filter_by(key=key).first()
             if setting:
                 setting.value = value
@@ -919,8 +1032,25 @@ def reports(type: str = "inventory", format: str | None = None,
         totals = {"suggested": sum(r["suggested"] for r in rows)}
         title = "Low-stock report"
     else:
-        rows = []
-        totals = {"revenue": 0, "cogs": 0, "profit": 0}
+        query = db.query(Sale)
+        if from_:
+            query = query.filter(Sale.sale_date >= iso_date(from_))
+        if to:
+            query = query.filter(Sale.sale_date <= iso_date(to))
+        rows = [{
+            "date": s.sale_date.isoformat(),
+            "reference": s.sale_reference,
+            "customerName": s.customer_name or "",
+            "revenue": s.total_revenue,
+            "cost": s.total_cost,
+            "profit": s.gross_profit,
+            "marginPercent": round((s.gross_profit * 100 / s.total_revenue) if s.total_revenue else 0, 2),
+        } for s in query.order_by(Sale.sale_date.desc()).all()]
+        totals = {
+            "revenue": sum(r["revenue"] for r in rows),
+            "cost": sum(r["cost"] for r in rows),
+            "profit": sum(r["profit"] for r in rows),
+        }
         title = "Profit analysis"
 
     if format == "csv":

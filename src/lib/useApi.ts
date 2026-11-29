@@ -24,12 +24,9 @@ export function useApi<T>(path: string | null): State<T> & { reload: () => void 
 
   useEffect(() => {
     if (!path) {
-      setState({ data: null, error: null, loading: false });
       return;
     }
     let cancelled = false;
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-
     apiGet<T>(path)
       .then((data) => {
         if (!cancelled) setState({ data, error: null, loading: false });
@@ -46,7 +43,10 @@ export function useApi<T>(path: string | null): State<T> & { reload: () => void 
     };
   }, [path, tick]);
 
-  const reload = useCallback(() => setTick((t) => t + 1), []);
+  const reload = useCallback(() => {
+    setState((prev) => ({ ...prev, loading: true, error: null }));
+    setTick((t) => t + 1);
+  }, []);
 
   return { ...state, reload };
 }
