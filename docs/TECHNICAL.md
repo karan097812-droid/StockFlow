@@ -39,11 +39,13 @@ Foreign keys are enabled on application SQLite connections with `PRAGMA foreign_
 
 ## 3. Money and quantities
 
-Stored monetary values and prices are integer amounts in the application's currency unit, as represented
-by the frontend money helpers. No floating-point money arithmetic is used for inventory calculations.
+Stored monetary values and prices are integer minor units (paisa). Product, purchase, and sale API
+inputs are currency-unit amounts and accept up to two decimal places; the backend parses them with
+decimal arithmetic before storing integer minor units. API responses retain the existing integer
+minor-unit representation. No floating-point money arithmetic is used for financial calculations.
 
-Quantities and prices must be whole numbers. Fractional JSON numbers and booleans are rejected for
-quantity and price fields. The weighted-average formula is:
+Quantities remain whole numbers. Fractional quantities, monetary values with more than two decimal
+places, and booleans are rejected. The weighted-average formula is:
 
 ```text
 new average = ((before quantity * before average) +
@@ -51,7 +53,7 @@ new average = ((before quantity * before average) +
               (before quantity + received quantity)
 ```
 
-The result is rounded to an integer using the existing integer formula in `backend/main.py`.
+The result is rounded to the nearest minor unit using integer arithmetic in `backend/main.py`.
 
 ## 4. Inventory movements
 
@@ -122,13 +124,18 @@ The dashboard and reports aggregate:
 - Recent stock movements
 - Low-stock products
 
+Dashboard charts always cover the current UTC month and the preceding 11 calendar months,
+independently of the dashboard date filter. Stock received and issued sum positive and negative
+movement quantities by UTC `created_at`; monthly revenue uses persisted sale totals grouped by `sale_date`.
+
 The inventory report includes only active products. Historical movement, purchase, and sale reports
 remain available for date filters and audit purposes.
 
 ## 9. CSV exports
 
 CSV responses use UTF-8 with a BOM. Text values that begin with spreadsheet formula characters such as
-`=`, `+`, `-`, or `@` are prefixed with a single quote to reduce formula-injection risk.
+`=`, `+`, `-`, or `@` are prefixed with a single quote to reduce formula-injection risk. Monetary
+columns are exported as currency-unit values with two decimal places.
 
 ## 10. Startup
 

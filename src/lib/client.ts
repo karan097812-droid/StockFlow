@@ -19,9 +19,16 @@ export class RequestError extends Error {
 
 async function parse<T>(res: Response): Promise<T> {
   const body = await res.json().catch(() => null);
-  if (!res.ok || !body || body.ok !== true) {
+  if (!res.ok) {
     throw new RequestError(
-      body?.error ?? `Request failed (HTTP ${res.status}).`,
+      typeof body?.error === "string" ? body.error : `Request failed (HTTP ${res.status}).`,
+      res.status,
+      body?.fields,
+    );
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.ok !== true || !("data" in body)) {
+    throw new RequestError(
+      typeof body?.error === "string" ? body.error : `The server returned an invalid response (HTTP ${res.status}).`,
       res.status,
       body?.fields,
     );

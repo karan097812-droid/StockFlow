@@ -145,14 +145,31 @@ export function SearchBox({
   placeholder?: string;
   width?: number;
 }) {
+  const [draftState, setDraftState] = useState({ value, draft: value });
+  if (draftState.value !== value) {
+    setDraftState({ value, draft: value });
+  }
+  const draft = draftState.value === value ? draftState.draft : value;
+  const onChangeRef = useRef(onChange);
+
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
+    if (draft === value) return;
+    const timer = window.setTimeout(() => onChangeRef.current(draft), 300);
+    return () => window.clearTimeout(timer);
+  }, [draft, value]);
+
   return (
     <Input
       type="search"
-      value={value}
+      value={draft}
       placeholder={placeholder}
       aria-label={placeholder}
       style={width ? { width } : undefined}
-      onChange={(e) => onChange(e.target.value)}
+      onChange={(e) => setDraftState({ value, draft: e.target.value })}
     />
   );
 }

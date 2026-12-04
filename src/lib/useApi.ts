@@ -15,7 +15,8 @@ type State<T> = {
  * pages can show a proper error state.
  */
 export function useApi<T>(path: string | null): State<T> & { reload: () => void } {
-  const [state, setState] = useState<State<T>>({
+  const [state, setState] = useState<State<T> & { path: string | null }>({
+    path,
     data: null,
     error: null,
     loading: Boolean(path),
@@ -29,13 +30,13 @@ export function useApi<T>(path: string | null): State<T> & { reload: () => void 
     let cancelled = false;
     apiGet<T>(path)
       .then((data) => {
-        if (!cancelled) setState({ data, error: null, loading: false });
+        if (!cancelled) setState({ path, data, error: null, loading: false });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
         const message =
           err instanceof RequestError ? err.message : "Could not load data.";
-        setState({ data: null, error: message, loading: false });
+        setState({ path, data: null, error: message, loading: false });
       });
 
     return () => {
@@ -48,5 +49,9 @@ export function useApi<T>(path: string | null): State<T> & { reload: () => void 
     setTick((t) => t + 1);
   }, []);
 
-  return { ...state, reload };
+  const visibleState =
+    state.path === path
+      ? state
+      : { data: null, error: null, loading: Boolean(path) };
+  return { ...visibleState, reload };
 }

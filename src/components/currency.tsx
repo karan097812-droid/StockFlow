@@ -28,7 +28,7 @@ export function CurrencyProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         setSettings({
           shop_name: data.shop_name || "StockFlow",
-          currency: data.currency || DEFAULT_CURRENCY,
+          currency: data.currency_symbol || data.currency || DEFAULT_CURRENCY,
         });
       })
       .catch(() => {

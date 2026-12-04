@@ -95,6 +95,36 @@ export default function ReportsPage() {
     setMovementType("");
   }
 
+  async function downloadCSV() {
+    setExportError(null);
+    try {
+      const res = await fetch(exportHref, { headers: { Accept: "text/csv" } });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(
+          typeof body?.error === "string" ? body.error : `Export failed (HTTP ${res.status}).`,
+        );
+      }
+      if (!res.headers.get("content-type")?.includes("text/csv")) {
+        const body = await res.json().catch(() => null);
+        throw new Error(
+          typeof body?.error === "string" ? body.error : "The server returned an invalid CSV response.",
+        );
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `stockflow-${type}-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Export failed.");
+    }
+  }
+
   return (
     <div className="page">
       <div className="page-head">
@@ -106,26 +136,7 @@ export default function ReportsPage() {
           </div>
         </div>
         <div className="head-actions">
-          <Button
-            onClick={async () => {
-              setExportError(null);
-              try {
-                const res = await fetch(exportHref);
-                if (!res.ok) throw new Error(`Export failed (HTTP ${res.status}).`);
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `stockflow-${type}-${new Date().toISOString().slice(0, 10)}.csv`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                URL.revokeObjectURL(url);
-              } catch (err) {
-                setExportError(err instanceof Error ? err.message : "Export failed.");
-              }
-            }}
-          >
+          <Button onClick={downloadCSV}>
             Export CSV
           </Button>
           <Button variant="primary" onClick={reload} disabled={loading}>
@@ -242,9 +253,9 @@ export default function ReportsPage() {
             <Button size="sm" variant="ghost" onClick={clearFilters}>
               Clear filters
             </Button>
-            <a className="btn btn-sm" href={exportHref}>
+            <Button size="sm" onClick={downloadCSV}>
               Download CSV
-            </a>
+            </Button>
           </div>
 
           <div className="panel">

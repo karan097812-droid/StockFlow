@@ -18,7 +18,7 @@ import {
 } from "@/components/ui";
 import { qs, RequestError, apiSend, type ListResponse, type Meta } from "@/lib/client";
 import { useApi } from "@/lib/useApi";
-import { amountToInput, formatNumber } from "@/lib/money";
+import { amountToInput, formatNumber, parseAmount, parseQuantity } from "@/lib/money";
 
 type SaleRow = {
   id: number;
@@ -322,8 +322,14 @@ function NewSale({ onDone }: { onDone: () => void }) {
   const updateLine = (index: number, patch: Partial<Line>) =>
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
 
-  const toPaisa = (v: string) => Math.round((Number(v) || 0) * 100);
-  const lineRevenue = (l: Line) => (Number(l.quantity) || 0) * toPaisa(l.sellingPrice);
+  const lineRevenue = (l: Line) => {
+    try {
+      const total = parseQuantity(l.quantity, { allowZero: true }) * parseAmount(l.sellingPrice);
+      return Number.isSafeInteger(total) ? total : 0;
+    } catch {
+      return 0;
+    }
+  };
 
   const totals = lines.reduce((sum, l) => sum + lineRevenue(l), 0);
 
@@ -419,7 +425,11 @@ function NewSale({ onDone }: { onDone: () => void }) {
       <div className="panel">
         <div className="panel-head">
           <span className="section-title">Items sold</span>
-          <Button size="sm" onClick={() => setLines((p) => [...p, emptyLine()])}>
+          <Button
+            size="sm"
+            onClick={() => setLines((p) => [...p, emptyLine()])}
+            disabled={lines.length >= 100}
+          >
             + Add line
           </Button>
         </div>
@@ -534,7 +544,7 @@ function NewSale({ onDone }: { onDone: () => void }) {
             {errors.items ? (
               <span className="field-error">{errors.items}</span>
             ) : (
-              "A sale can never exceed the stock available — the server checks again before saving."
+              "A sale can never exceed available stock; the server checks again before saving. Maximum 100 lines."
             )}
           </span>
           <div className="pager-buttons">

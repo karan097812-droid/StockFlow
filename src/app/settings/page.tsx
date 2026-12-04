@@ -378,7 +378,7 @@ function DemoPanel({ onChanged }: { onChanged: () => void }) {
       await apiSend("POST", "/api/demo");
       setMessage({
         kind: "ok",
-        text: "Demo data created: categories, suppliers, products, purchases, sales and adjustments with realistic dates.",
+        text: "Demo data created: categories, suppliers, products and opening stock movements.",
       });
       onChanged();
     } catch (err) {
@@ -423,10 +423,10 @@ function DemoPanel({ onChanged }: { onChanged: () => void }) {
           </Banner>
         )}
         <div className="small muted" style={{ maxWidth: "72ch" }}>
-          Demo mode inserts a clearly labelled sample dataset so the dashboard charts, reports and
-          workflows can be evaluated without real business records. It only runs when the product
-          table is empty, so it can never overwrite your data. Resetting removes only demo records,
-          and only when this database was created by demo mode.
+          Demo mode inserts labelled categories, suppliers, products and opening-stock movements
+          for exploring inventory and stock reports. It only runs when the product table is empty.
+          Reset is available only while the seeded inventory is unchanged and no purchase or sale
+          transactions have been recorded.
         </div>
         <div className="row">
           <Button variant="primary" onClick={() => setConfirmSeed(true)} loading={busy}>
@@ -443,7 +443,7 @@ function DemoPanel({ onChanged }: { onChanged: () => void }) {
         title="Load demo data"
         confirmLabel="Create demo data"
         busy={busy}
-        message="This inserts sample categories, suppliers, products, purchases, sales and stock movements into the current database. It is refused if any product already exists."
+        message="This inserts sample categories, suppliers, products and opening-stock movements into the current database. It is refused if any product already exists."
         onConfirm={seed}
         onCancel={() => setConfirmSeed(false)}
       />

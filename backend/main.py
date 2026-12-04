@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import re
 import secrets
-from datetime import date, datetime, timedelta
-from typing import Any, Iterable
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Iterable, NoReturn
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, or_, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db
@@ -28,7 +31,55 @@ from .models import (
 
 app = FastAPI(title="StockFlow API", version="1.0.0")
 MAX_BODY_BYTES = 1_000_000
+MAX_TRANSACTION_LINES = 100
 MAX_SQLITE_INTEGER = 9_223_372_036_854_775_807
+
+
+class RequestBodyLimitMiddleware:
+    def __init__(self, app, max_body_bytes: int):
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        body_buffer = bytearray()
+        body_size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body", b"")
+            body_size += len(chunk)
+            if body_size > self.max_body_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"ok": False, "error": "Request body is too large."},
+                )
+                await response(scope, receive, send)
+                return
+            body_buffer.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        body = bytes(body_buffer)
+        body_sent = False
+
+        async def replay_body():
+            nonlocal body_sent
+            if body_sent:
+                return await receive()
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay_body, send)
+
+
+app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=MAX_BODY_BYTES)
 
 MOVEMENT_TYPES = [
     "PURCHASE",
@@ -83,7 +134,7 @@ def ok(data: Any, status_code: int = 200):
     return JSONResponse(status_code=status_code, content={"ok": True, "data": data})
 
 
-def bad(message: str, status_code: int = 400, fields: dict[str, str] | None = None):
+def bad(message: str, status_code: int = 400, fields: dict[str, str] | None = None) -> NoReturn:
     detail: dict[str, Any] = {"error": message}
     if fields:
         detail["fields"] = fields
@@ -137,6 +188,36 @@ def signed_integer(value: Any, field: str) -> int:
     return result
 
 
+def money_minor_units(value: Any, field: str) -> int:
+    if isinstance(value, bool) or value is None or not isinstance(value, (str, int, float)):
+        bad(f"{field} must be a valid amount.", fields={field: "Enter an amount with up to two decimal places."})
+    raw = str(value).strip()
+    if isinstance(value, str):
+        raw = re.sub(r"^rs\.?\s*", "", raw, flags=re.IGNORECASE).replace(",", "")
+    if not re.fullmatch(r"\d+(?:\.\d{0,2})?|\.\d{1,2}", raw):
+        bad(f"{field} must be a valid amount with up to two decimal places.",
+            fields={field: "Enter an amount with up to two decimal places."})
+    try:
+        amount = Decimal(raw)
+    except InvalidOperation:
+        bad(f"{field} must be a valid amount.", fields={field: "Enter a valid amount."})
+    if not amount.is_finite() or amount < 0:
+        bad(f"{field} must be zero or greater.", fields={field: "Amount cannot be negative."})
+    if amount.as_tuple().exponent < -2:
+        bad(f"{field} supports at most two decimal places.",
+            fields={field: "Amount supports at most two decimal places."})
+    digits = "".join(str(digit) for digit in amount.as_tuple().digits)
+    exponent = amount.as_tuple().exponent
+    scale = exponent + 2
+    significant_digits = digits.lstrip("0") or "0"
+    if scale < 0 or len(significant_digits) + scale > 19:
+        bad(f"{field} is too large.", fields={field: f"{field} is too large."})
+    minor_units = int(significant_digits) * (10 ** scale)
+    if minor_units > MAX_SQLITE_INTEGER:
+        bad(f"{field} is too large.", fields={field: f"{field} is too large."})
+    return minor_units
+
+
 def weighted_average_cost(before_quantity: int, before_cost: int, added_quantity: int, added_cost: int) -> int:
     denominator = before_quantity + added_quantity
     if denominator <= 0:
@@ -184,6 +265,161 @@ def safe_csv_value(value: Any) -> Any:
         if stripped.startswith(("=", "+", "-", "@", "\t")):
             return "'" + value
     return value
+
+
+CSV_MONEY_FIELDS = {
+    "averageCost", "sellingPrice", "inventoryValue", "unitCost", "unitCostAtSale",
+    "totalCost", "cost", "value", "revenue", "profit", "purchaseCost",
+    "lineTotal", "lineRevenue", "lineCost", "lineProfit", "totalRevenue", "grossProfit",
+}
+
+REPORT_COLUMNS = {
+    "inventory": [
+        {"key": "name", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "category", "label": "Category"},
+        {"key": "currentQuantity", "label": "Quantity", "number": True},
+        {"key": "unit", "label": "Unit"},
+        {"key": "averageCost", "label": "Average cost", "money": True},
+        {"key": "sellingPrice", "label": "Selling price", "money": True},
+        {"key": "inventoryValue", "label": "Inventory value", "money": True},
+        {"key": "supplierName", "label": "Supplier"},
+        {"key": "status", "label": "Status"},
+    ],
+    "stock-in": [
+        {"key": "date", "label": "Date"},
+        {"key": "productName", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "supplierName", "label": "Supplier"},
+        {"key": "quantity", "label": "Quantity", "number": True},
+        {"key": "unitCost", "label": "Unit cost", "money": True},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+        {"key": "movementType", "label": "Movement"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "notes", "label": "Notes"},
+    ],
+    "stock-out": [
+        {"key": "date", "label": "Date"},
+        {"key": "productName", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "supplierName", "label": "Supplier"},
+        {"key": "quantity", "label": "Quantity", "number": True},
+        {"key": "unitCost", "label": "Unit cost", "money": True},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+        {"key": "movementType", "label": "Movement"},
+        {"key": "quantityChange", "label": "Signed change", "number": True},
+        {"key": "reference", "label": "Reference"},
+        {"key": "notes", "label": "Notes"},
+    ],
+    "product-movement": [
+        {"key": "date", "label": "Date"},
+        {"key": "productName", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "quantityChange", "label": "Change", "number": True},
+        {"key": "quantityBefore", "label": "Before", "number": True},
+        {"key": "quantityAfter", "label": "After", "number": True},
+        {"key": "unitCost", "label": "Unit cost", "money": True},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+        {"key": "movementType", "label": "Movement"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "notes", "label": "Notes"},
+    ],
+    "movements": [
+        {"key": "date", "label": "Date"},
+        {"key": "productName", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "quantityChange", "label": "Change", "number": True},
+        {"key": "quantityBefore", "label": "Before", "number": True},
+        {"key": "quantityAfter", "label": "After", "number": True},
+        {"key": "unitCost", "label": "Unit cost", "money": True},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+        {"key": "movementType", "label": "Movement"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "notes", "label": "Notes"},
+    ],
+    "sales": [
+        {"key": "date", "label": "Date"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "customerName", "label": "Customer"},
+        {"key": "items", "label": "Lines", "number": True},
+        {"key": "units", "label": "Units", "number": True},
+        {"key": "revenue", "label": "Revenue", "money": True},
+        {"key": "cost", "label": "Cost of goods", "money": True},
+        {"key": "profit", "label": "Gross profit", "money": True},
+    ],
+    "purchases": [
+        {"key": "date", "label": "Date"},
+        {"key": "supplierName", "label": "Supplier"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "items", "label": "Lines", "number": True},
+        {"key": "units", "label": "Units", "number": True},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+        {"key": "paymentStatus", "label": "Payment"},
+    ],
+    "low-stock": [
+        {"key": "name", "label": "Product"},
+        {"key": "sku", "label": "SKU"},
+        {"key": "category", "label": "Category"},
+        {"key": "currentQuantity", "label": "Current", "number": True},
+        {"key": "minimumStock", "label": "Minimum", "number": True},
+        {"key": "suggested", "label": "Suggested order", "number": True},
+        {"key": "unit", "label": "Unit"},
+        {"key": "supplierName", "label": "Supplier"},
+        {"key": "supplierPhone", "label": "Phone"},
+        {"key": "status", "label": "Status"},
+    ],
+    "profit": [
+        {"key": "date", "label": "Date"},
+        {"key": "reference", "label": "Reference"},
+        {"key": "customerName", "label": "Customer"},
+        {"key": "revenue", "label": "Revenue", "money": True},
+        {"key": "cost", "label": "Cost of goods", "money": True},
+        {"key": "profit", "label": "Gross profit", "money": True},
+        {"key": "marginPercent", "label": "Margin", "number": True},
+    ],
+}
+
+REPORT_TOTAL_LABELS = {
+    "inventory": [
+        {"key": "currentQuantity", "label": "Total quantity"},
+        {"key": "inventoryValue", "label": "Total inventory value", "money": True},
+    ],
+    "stock-in": [
+        {"key": "quantity", "label": "Total quantity"},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+    ],
+    "stock-out": [
+        {"key": "quantity", "label": "Total quantity"},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+    ],
+    "product-movement": [
+        {"key": "quantityChange", "label": "Net quantity change"},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+    ],
+    "movements": [
+        {"key": "quantityChange", "label": "Net quantity change"},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+    ],
+    "sales": [
+        {"key": "units", "label": "Total units"},
+        {"key": "revenue", "label": "Total revenue", "money": True},
+        {"key": "cost", "label": "Total cost", "money": True},
+        {"key": "profit", "label": "Total profit", "money": True},
+    ],
+    "purchases": [
+        {"key": "units", "label": "Total units"},
+        {"key": "totalCost", "label": "Total cost", "money": True},
+    ],
+    "low-stock": [
+        {"key": "currentQuantity", "label": "Current units"},
+        {"key": "suggested", "label": "Suggested units"},
+    ],
+    "profit": [
+        {"key": "revenue", "label": "Total revenue", "money": True},
+        {"key": "cost", "label": "Total cost", "money": True},
+        {"key": "profit", "label": "Total profit", "money": True},
+    ],
+}
 
 
 @app.on_event("startup")
@@ -423,8 +659,8 @@ def create_product(payload: dict[str, Any], db: Session = Depends(get_db)):
     name = text(payload.get("name"), "Product name", max_length=160)
     if db.query(Product).filter(func.lower(Product.sku) == sku.lower()).first():
         bad("This SKU is already used by another product.", 409, {"sku": "This SKU is already used by another product."})
-    purchase_cost = integer(payload.get("purchaseCost", 0), "Purchase cost")
-    selling_price = integer(payload.get("sellingPrice", 0), "Selling price")
+    purchase_cost = money_minor_units(payload.get("purchaseCost", 0), "Purchase cost")
+    selling_price = money_minor_units(payload.get("sellingPrice", 0), "Selling price")
     minimum_stock = integer(payload.get("minimumStock", 0), "Minimum stock")
     opening = integer(payload.get("openingQuantity", 0), "Opening quantity")
     category_id = payload.get("categoryId") or None
@@ -484,8 +720,8 @@ def update_product(product_id: int, payload: dict[str, Any], db: Session = Depen
     product.barcode = text(payload.get("barcode"), "Barcode", required=False, max_length=80) or None
     product.unit = text(payload.get("unit"), "Unit", required=False, max_length=40) or "pieces"
     product.description = text(payload.get("description"), "Description", required=False) or None
-    product.purchase_cost = integer(payload.get("purchaseCost", 0), "Purchase cost")
-    product.selling_price = integer(payload.get("sellingPrice", 0), "Selling price")
+    product.purchase_cost = money_minor_units(payload.get("purchaseCost", 0), "Purchase cost")
+    product.selling_price = money_minor_units(payload.get("sellingPrice", 0), "Selling price")
     product.minimum_stock = integer(payload.get("minimumStock", 0), "Minimum stock")
     category_id = payload.get("categoryId") or None
     supplier_id = payload.get("supplierId") or None
@@ -590,6 +826,8 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
     lines = payload.get("items") or payload.get("lines")
     if not isinstance(lines, list) or not lines:
         bad("At least one purchase line is required.", fields={"items": "At least one purchase line is required."})
+    if len(lines) > MAX_TRANSACTION_LINES:
+        bad("A purchase can contain at most 100 lines.", fields={"items": "A purchase can contain at most 100 lines."})
     supplier_id = payload.get("supplierId") or None
     supplier_id = integer(supplier_id, "Supplier", allow_zero=False) if supplier_id is not None else None
     if supplier_id is not None and not db.get(Supplier, supplier_id):
@@ -628,7 +866,7 @@ def create_purchase(payload: dict[str, Any], db: Session = Depends(get_db)):
             if not product or not product.active:
                 bad("Product not found or is archived.", 404)
             quantity = integer(line.get("quantity"), "Quantity", allow_zero=False)
-            unit_cost = integer(line.get("unitCost"), "Unit cost")
+            unit_cost = money_minor_units(line.get("unitCost"), "Unit cost")
             line_total = safe_multiply(quantity, unit_cost, "Purchase line total")
             db.add(PurchaseItem(purchase_id=purchase.id, product_id=product.id, quantity=quantity,
                                 unit_cost=unit_cost, line_total=line_total))
@@ -659,7 +897,7 @@ def get_purchase(purchase_id: int, db: Session = Depends(get_db)):
         "purchaseDate": purchase.purchase_date.isoformat(), "totalCost": purchase.total_cost,
         "paymentStatus": purchase.payment_status, "notes": purchase.notes, "createdAt": dt(purchase.created_at),
         "items": [{
-            "productId": i.product_id, "productName": i.product.name, "sku": i.product.sku,
+            "id": i.id, "productId": i.product_id, "productName": i.product.name, "sku": i.product.sku,
             "unit": i.product.unit, "quantity": i.quantity, "unitCost": i.unit_cost, "lineTotal": i.line_total,
         } for i in purchase.items],
     })
@@ -703,6 +941,8 @@ def create_sale(payload: dict[str, Any], db: Session = Depends(get_db)):
     lines = payload.get("items") or payload.get("lines")
     if not isinstance(lines, list) or not lines:
         bad("At least one sale line is required.", fields={"items": "At least one sale line is required."})
+    if len(lines) > MAX_TRANSACTION_LINES:
+        bad("A sale can contain at most 100 lines.", fields={"items": "A sale can contain at most 100 lines."})
     reference = text(payload.get("saleReference") or payload.get("reference"), "Sale reference", required=False, max_length=100)
     if not reference:
         reference = f"INV-{datetime.utcnow().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
@@ -732,7 +972,11 @@ def create_sale(payload: dict[str, Any], db: Session = Depends(get_db)):
             if quantity > product.current_quantity:
                 bad(f"Only {product.current_quantity} units of {product.name} are available.", 400,
                     {"quantity": f"Only {product.current_quantity} units are available."})
-            selling_price = integer(line.get("sellingPrice", product.selling_price), "Selling price")
+            selling_price = (
+                money_minor_units(line["sellingPrice"], "Selling price")
+                if "sellingPrice" in line
+                else product.selling_price
+            )
             unit_cost = product.average_cost
             line_revenue = safe_multiply(quantity, selling_price, "Sale line revenue")
             line_cost = safe_multiply(quantity, unit_cost, "Sale line cost")
@@ -785,14 +1029,16 @@ def list_movements(productId: int | None = None, type: str | None = None, q: str
                    db: Session = Depends(get_db)):
     validate_date_range(from_, to)
     query = db.query(StockMovement)
+    if type and type not in MOVEMENT_TYPES:
+        bad("Invalid movement type.", fields={"type": "Choose a valid movement type."})
     if productId:
         query = query.filter(StockMovement.product_id == productId)
-    if type and type in MOVEMENT_TYPES:
+    if type:
         query = query.filter(StockMovement.movement_type == type)
     if from_:
         query = query.filter(StockMovement.created_at >= datetime.combine(iso_date(from_), datetime.min.time()))
     if to:
-        query = query.filter(StockMovement.created_at < datetime.combine(iso_date(to), datetime.max.time()))
+        query = query.filter(StockMovement.created_at <= datetime.combine(iso_date(to), datetime.max.time()))
     if q:
         like = f"%{q}%"
         query = query.join(Product).filter(or_(Product.name.ilike(like), Product.sku.ilike(like),
@@ -943,25 +1189,54 @@ def dashboard(from_: str | None = Query(None, alias="from"), to: str | None = No
         "suggested": max(p.minimum_stock * 2 - p.current_quantity, 0),
         "supplierName": p.supplier.name if p.supplier else None,
     } for p in active if p.current_quantity <= p.minimum_stock]
-    monthly = []
-    month_cursor = range_from.replace(day=1)
-    month_limit = 24
-    while month_cursor <= range_to and month_limit:
+    chart_today = datetime.now(timezone.utc).date()
+    month_cursor = chart_today.replace(day=1)
+    for _ in range(11):
+        month_cursor = (month_cursor - timedelta(days=1)).replace(day=1)
+    chart_start = month_cursor
+    monthly_by_key = {}
+    while month_cursor <= chart_today.replace(day=1):
         if month_cursor.month == 12:
             next_month = month_cursor.replace(year=month_cursor.year + 1, month=1)
         else:
             next_month = month_cursor.replace(month=month_cursor.month + 1)
-        month_end = next_month - timedelta(days=1)
-        month_sales = [s for s in sales if month_cursor <= s.sale_date <= month_end]
-        month_purchases = [p for p in purchases if month_cursor <= p.purchase_date <= month_end]
-        monthly.append({
-            "month": month_cursor.strftime("%Y-%m"),
-            "purchases": sum(p.total_cost for p in month_purchases),
-            "sales": sum(s.total_revenue for s in month_sales),
-            "profit": sum(s.gross_profit for s in month_sales),
-        })
+        key = month_cursor.strftime("%Y-%m")
+        monthly_by_key[key] = {
+            "month": key, "stockIn": 0, "stockOut": 0, "revenue": 0,
+            "purchases": 0, "sales": 0, "profit": 0,
+        }
         month_cursor = next_month
-        month_limit -= 1
+    chart_end = month_cursor
+    monthly = list(monthly_by_key.values())
+
+    movement_start = datetime.combine(chart_start, datetime.min.time())
+    movement_end = datetime.combine(chart_end, datetime.min.time())
+    chart_movements = db.query(StockMovement).filter(
+        StockMovement.created_at >= movement_start,
+        StockMovement.created_at < movement_end,
+    ).all()
+    for movement in chart_movements:
+        month = monthly_by_key[movement.created_at.strftime("%Y-%m")]
+        month["stockIn"] += max(movement.quantity_change, 0)
+        month["stockOut"] += max(-movement.quantity_change, 0)
+
+    chart_purchases = db.query(Purchase).filter(
+        Purchase.purchase_date >= chart_start,
+        Purchase.purchase_date < chart_end,
+    ).all()
+    for purchase in chart_purchases:
+        month = monthly_by_key[purchase.purchase_date.strftime("%Y-%m")]
+        month["purchases"] += purchase.total_cost
+
+    chart_sales = db.query(Sale).filter(
+        Sale.sale_date >= chart_start,
+        Sale.sale_date < chart_end,
+    ).all()
+    for sale in chart_sales:
+        month = monthly_by_key[sale.sale_date.strftime("%Y-%m")]
+        month["revenue"] += sale.total_revenue
+        month["sales"] += sale.total_revenue
+        month["profit"] += sale.gross_profit
     recent = [{
         "id": m.id, "movementType": m.movement_type, "quantityChange": m.quantity_change,
         "quantityBefore": m.quantity_before, "quantityAfter": m.quantity_after,
@@ -1047,8 +1322,26 @@ def load_demo(db: Session = Depends(get_db)):
         add_movement(db, product, "STOCK_CORRECTION", opening, product.purchase_cost,
                      "opening", "Opening stock", "DEMO DATA")
         product.average_cost = product.purchase_cost
+    db.flush()
+    db.add(Setting(key="demo_manifest", value=demo_data_manifest(db)))
     db.commit()
     return ok({"created": True}, 201)
+
+
+def demo_data_manifest(db: Session) -> str:
+    models = {
+        "categories": Category,
+        "suppliers": Supplier,
+        "products": Product,
+        "stock_movements": StockMovement,
+    }
+    snapshot = {}
+    for name, model in models.items():
+        rows = db.execute(
+            select(*model.__table__.columns).order_by(model.id)
+        ).mappings()
+        snapshot[name] = [dict(row) for row in rows]
+    return json.dumps(snapshot, sort_keys=True, default=str)
 
 
 @app.delete("/api/demo")
@@ -1058,9 +1351,15 @@ def reset_demo(db: Session = Depends(get_db)):
         bad("Reset is only available for a demo database.", 409)
     if db.query(Purchase).count() or db.query(Sale).count():
         bad("Demo reset is not available after purchase or sale transactions are recorded.", 409)
+    manifest = db.query(Setting).filter_by(key="demo_manifest").first()
+    if not manifest:
+        bad("Demo reset is unavailable because this demo dataset cannot be verified.", 409)
+    if manifest.value != demo_data_manifest(db):
+        bad("Demo reset is unavailable because records changed after demo data was loaded.", 409)
     for model in (SaleItem, Sale, PurchaseItem, Purchase, StockMovement, Product, Supplier, Category):
         db.query(model).delete(synchronize_session=False)
     demo_setting.value = "false"
+    db.delete(manifest)
     db.commit()
     return ok({"deleted": True})
 
@@ -1092,22 +1391,39 @@ def reports(type: str = "inventory", format: str | None = None,
             "sellingPrice": p.selling_price, "inventoryValue": p.current_quantity * p.average_cost,
             "supplierName": p.supplier.name if p.supplier else "", "status": "out" if p.current_quantity <= 0 else ("low" if p.current_quantity <= p.minimum_stock else "in"),
         } for p in query.order_by(Product.name).all()]
-        totals = {"units": sum(r["currentQuantity"] for r in rows), "value": sum(r["inventoryValue"] for r in rows)}
+        total_units = sum(r["currentQuantity"] for r in rows)
+        total_value = sum(r["inventoryValue"] for r in rows)
+        totals = {
+            "units": total_units,
+            "value": total_value,
+            "currentQuantity": total_units,
+            "inventoryValue": total_value,
+        }
         title = "Inventory report"
     elif type in ("stock-in", "stock-out", "product-movement", "movements"):
-        query = db.query(StockMovement)
+        query = db.query(StockMovement).join(Product).outerjoin(Supplier, Product.supplier_id == Supplier.id)
         if productId:
             query = query.filter(StockMovement.product_id == productId)
         if type == "stock-in":
             query = query.filter(StockMovement.quantity_change > 0)
         elif type == "stock-out":
             query = query.filter(StockMovement.quantity_change < 0)
-        elif movementType:
+        if movementType:
             query = query.filter(StockMovement.movement_type == movementType)
+        if categoryId:
+            query = query.filter(Product.category_id == categoryId)
+        if supplierId:
+            query = query.filter(Product.supplier_id == supplierId)
+        if q:
+            like = f"%{q}%"
+            query = query.filter(or_(
+                Product.name.ilike(like), Product.sku.ilike(like), Supplier.name.ilike(like),
+                StockMovement.reference.ilike(like), StockMovement.notes.ilike(like),
+            ))
         if from_:
             query = query.filter(StockMovement.created_at >= datetime.combine(iso_date(from_), datetime.min.time()))
         if to:
-            query = query.filter(StockMovement.created_at < datetime.combine(iso_date(to), datetime.max.time()))
+            query = query.filter(StockMovement.created_at <= datetime.combine(iso_date(to), datetime.max.time()))
         rows = [{
             "date": dt(m.created_at), "productName": m.product.name, "sku": m.product.sku,
             "supplierName": m.product.supplier.name if m.product.supplier else "",
@@ -1116,10 +1432,19 @@ def reports(type: str = "inventory", format: str | None = None,
             "quantityBefore": m.quantity_before, "quantityAfter": m.quantity_after,
             "reference": m.reference or "", "notes": m.notes or "",
         } for m in query.order_by(StockMovement.created_at.desc()).all()]
-        totals = {"quantity": sum(r["quantity"] for r in rows), "cost": sum(r["totalCost"] for r in rows),
-                  "in": sum(r["quantityChange"] for r in rows if r["quantityChange"] > 0),
-                  "out": sum(-r["quantityChange"] for r in rows if r["quantityChange"] < 0),
-                  "value": sum(r["totalCost"] for r in rows)}
+        total_cost = sum(r["totalCost"] for r in rows)
+        totals = {
+            "quantity": sum(r["quantity"] for r in rows),
+            "cost": total_cost,
+            "value": total_cost,
+            "in": sum(r["quantityChange"] for r in rows if r["quantityChange"] > 0),
+            "out": sum(-r["quantityChange"] for r in rows if r["quantityChange"] < 0),
+            "totalCost": total_cost,
+        }
+        if type in ("stock-in", "stock-out"):
+            totals["quantity"] = sum(r["quantity"] for r in rows)
+        else:
+            totals["quantityChange"] = sum(r["quantityChange"] for r in rows)
         title = "Stock movement ledger" if type in ("product-movement", "movements") else ("Stock-in report" if type == "stock-in" else "Stock-out report")
     elif type == "sales":
         query = db.query(Sale)
@@ -1127,39 +1452,69 @@ def reports(type: str = "inventory", format: str | None = None,
             query = query.filter(Sale.sale_date >= iso_date(from_))
         if to:
             query = query.filter(Sale.sale_date <= iso_date(to))
+        if q:
+            like = f"%{q}%"
+            query = query.filter(or_(Sale.sale_reference.ilike(like), Sale.customer_name.ilike(like)))
         rows = [{
             "date": s.sale_date.isoformat(), "reference": s.sale_reference,
             "customerName": s.customer_name or "", "items": len(s.items),
             "units": sum(i.quantity for i in s.items), "revenue": s.total_revenue,
             "cost": s.total_cost, "profit": s.gross_profit,
         } for s in query.order_by(Sale.sale_date.desc()).all()]
-        totals = {"revenue": sum(r["revenue"] for r in rows), "cost": sum(r["cost"] for r in rows), "profit": sum(r["profit"] for r in rows)}
+        totals = {
+            "units": sum(r["units"] for r in rows),
+            "revenue": sum(r["revenue"] for r in rows),
+            "cost": sum(r["cost"] for r in rows),
+            "profit": sum(r["profit"] for r in rows),
+        }
         title = "Sales report"
     elif type == "purchases":
-        query = db.query(Purchase)
+        query = db.query(Purchase).outerjoin(Supplier, Purchase.supplier_id == Supplier.id)
         if supplierId:
             query = query.filter(Purchase.supplier_id == supplierId)
         if from_:
             query = query.filter(Purchase.purchase_date >= iso_date(from_))
         if to:
             query = query.filter(Purchase.purchase_date <= iso_date(to))
+        if q:
+            like = f"%{q}%"
+            query = query.filter(or_(Purchase.purchase_reference.ilike(like), Supplier.name.ilike(like)))
         rows = [{
             "date": p.purchase_date.isoformat(), "supplierName": p.supplier.name if p.supplier else "",
             "reference": p.purchase_reference, "items": len(p.items),
             "units": sum(i.quantity for i in p.items), "totalCost": p.total_cost,
             "paymentStatus": p.payment_status,
         } for p in query.order_by(Purchase.purchase_date.desc()).all()]
-        totals = {"totalCost": sum(r["totalCost"] for r in rows)}
+        totals = {
+            "units": sum(r["units"] for r in rows),
+            "totalCost": sum(r["totalCost"] for r in rows),
+        }
         title = "Purchase report"
     elif type == "low-stock":
+        query = db.query(Product).outerjoin(Category, Product.category_id == Category.id).outerjoin(
+            Supplier, Product.supplier_id == Supplier.id
+        ).filter(Product.active.is_(True), Product.current_quantity <= Product.minimum_stock)
+        if categoryId:
+            query = query.filter(Product.category_id == categoryId)
+        if supplierId:
+            query = query.filter(Product.supplier_id == supplierId)
+        if q:
+            like = f"%{q}%"
+            query = query.filter(or_(
+                Product.name.ilike(like), Product.sku.ilike(like), Category.name.ilike(like),
+                Supplier.name.ilike(like), Supplier.phone.ilike(like),
+            ))
         rows = [{
             "name": p.name, "sku": p.sku, "category": p.category.name if p.category else "Uncategorised",
             "currentQuantity": p.current_quantity, "minimumStock": p.minimum_stock,
             "suggested": max(p.minimum_stock * 2 - p.current_quantity, 0), "unit": p.unit,
             "supplierName": p.supplier.name if p.supplier else "", "supplierPhone": p.supplier.phone if p.supplier else "",
             "status": "out" if p.current_quantity <= 0 else "low",
-        } for p in db.query(Product).filter(Product.active.is_(True), Product.current_quantity <= Product.minimum_stock).order_by(Product.name).all()]
-        totals = {"suggested": sum(r["suggested"] for r in rows)}
+        } for p in query.order_by(Product.name).all()]
+        totals = {
+            "currentQuantity": sum(r["currentQuantity"] for r in rows),
+            "suggested": sum(r["suggested"] for r in rows),
+        }
         title = "Low-stock report"
     else:
         query = db.query(Sale)
@@ -1181,17 +1536,68 @@ def reports(type: str = "inventory", format: str | None = None,
             "cost": sum(r["cost"] for r in rows),
             "profit": sum(r["profit"] for r in rows),
         }
+        purchase_query = db.query(Purchase)
+        if from_:
+            purchase_query = purchase_query.filter(Purchase.purchase_date >= iso_date(from_))
+        if to:
+            purchase_query = purchase_query.filter(Purchase.purchase_date <= iso_date(to))
+        purchases = purchase_query.all()
+        summary = {
+            "revenue": totals["revenue"],
+            "cogs": totals["cost"],
+            "profit": totals["profit"],
+            "salesCount": len(rows),
+            "units": sum(sum(i.quantity for i in sale.items) for sale in query.all()),
+            "purchaseCost": sum(p.total_cost for p in purchases),
+            "purchaseCount": len(purchases),
+        }
         title = "Profit analysis"
 
     if format == "csv":
-        headers = list(rows[0].keys()) if rows else ["No data"]
+        columns = REPORT_COLUMNS[type]
+        total_labels = REPORT_TOTAL_LABELS[type]
+        headers = [column["key"] for column in columns]
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=headers)
         writer.writeheader()
         for row in rows:
-            writer.writerow({key: safe_csv_value(value) for key, value in row.items()})
+            csv_row = {}
+            for key in headers:
+                value = row.get(key)
+                if key in CSV_MONEY_FIELDS and isinstance(value, int):
+                    csv_row[key] = Decimal(value).scaleb(-2)
+                else:
+                    csv_row[key] = safe_csv_value(value)
+            writer.writerow(csv_row)
+        if rows and total_labels:
+            total_row: dict[str, Any] = {key: "" for key in headers}
+            total_row[headers[0]] = f"Total ({len(rows)} rows)"
+            for total_label in total_labels:
+                key = total_label["key"]
+                value = totals.get(key)
+                total_row[key] = Decimal(value).scaleb(-2) if total_label.get("money") else value
+            writer.writerow(total_row)
         return StreamingResponse(iter([output.getvalue().encode("utf-8-sig")]),
                                  media_type="text/csv",
                                  headers={"Content-Disposition": f"attachment; filename=stockflow-{type}.csv"})
-    return ok({"type": type, "title": title, "rows": rows, "totals": totals, "columns": [],
-               "totalLabels": [], "summary": None, "product": None})
+    product_data = None
+    if type == "product-movement" and productId:
+        product = db.get(Product, productId)
+        if product:
+            product_data = {
+                "name": product.name, "sku": product.sku, "currentQuantity": product.current_quantity,
+                "averageCost": product.average_cost, "inventoryValue": product.current_quantity * product.average_cost,
+                "unit": product.unit,
+            }
+    return ok({
+        "type": type,
+        "title": title,
+        "columns": REPORT_COLUMNS[type],
+        "totalLabels": REPORT_TOTAL_LABELS[type],
+        "rows": rows,
+        "totals": totals,
+        "summary": summary if type == "profit" else None,
+        "product": product_data,
+        "range": {"from": from_, "to": to},
+        "generatedAt": datetime.now().astimezone().isoformat(),
+    })

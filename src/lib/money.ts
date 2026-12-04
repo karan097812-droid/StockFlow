@@ -18,7 +18,7 @@ const AMOUNT_RE = /^(-?)(\d*)(?:\.(\d{1,2}))?$/;
 export function parseAmount(value: unknown): number {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error("Amount must be a finite number");
-    return Math.round(value * 100);
+    value = String(value);
   }
   if (typeof value !== "string") throw new Error("Amount is required");
 
@@ -31,9 +31,10 @@ export function parseAmount(value: unknown): number {
   const [, sign, whole, frac] = m;
   if (!whole && !frac) throw new Error("Amount must be a number, e.g. 1250 or 1250.50");
 
-  const rupees = whole ? parseInt(whole, 10) : 0;
-  const paisa = frac ? parseInt(frac.padEnd(2, "0"), 10) : 0;
+  const rupees = Number(whole || "0");
+  const paisa = Number((frac || "").padEnd(2, "0") || "0");
   const total = rupees * 100 + paisa;
+  if (!Number.isSafeInteger(total)) throw new Error("Amount is too large");
   return sign === "-" ? -total : total;
 }
 

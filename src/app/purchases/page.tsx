@@ -18,7 +18,7 @@ import {
 } from "@/components/ui";
 import { qs, RequestError, apiSend, type ListResponse, type Meta } from "@/lib/client";
 import { useApi } from "@/lib/useApi";
-import { amountToInput, formatNumber } from "@/lib/money";
+import { amountToInput, formatNumber, parseAmount, parseQuantity } from "@/lib/money";
 import { PAYMENT_STATUSES } from "@/lib/validation";
 
 type PurchaseRow = {
@@ -309,13 +309,15 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)));
   };
 
-  const totals = lines.reduce((sum, l) => {
-    const qty = Number(l.quantity) || 0;
-    const cost = Math.round((Number(l.unitCost) || 0) * 100);
-    return sum + (Number.isFinite(cost) ? qty * cost : 0);
-  }, 0);
-
-  const lineTotal = (l: Line) => (Number(l.quantity) || 0) * Math.round((Number(l.unitCost) || 0) * 100);
+  const lineTotal = (l: Line) => {
+    try {
+      const total = parseQuantity(l.quantity, { allowZero: true }) * parseAmount(l.unitCost);
+      return Number.isSafeInteger(total) ? total : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const totals = lines.reduce((sum, line) => sum + lineTotal(line), 0);
 
   const addLine = () => setLines((prev) => [...prev, emptyLine()]);
   const removeLine = (index: number) => setLines((prev) => prev.filter((_, i) => i !== index));
@@ -431,7 +433,7 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
       <div className="panel">
         <div className="panel-head">
           <span className="section-title">Products received</span>
-          <Button size="sm" onClick={addLine}>
+          <Button size="sm" onClick={addLine} disabled={lines.length >= 100}>
             + Add line
           </Button>
         </div>
@@ -537,7 +539,7 @@ function NewPurchase({ onDone }: { onDone: () => void }) {
         </div>
         <div className="pager">
           <span className="small muted">
-            {errors.items ? <span className="field-error">{errors.items}</span> : "Quantities must be greater than zero; costs cannot be negative."}
+            {errors.items ? <span className="field-error">{errors.items}</span>             : "Quantities must be greater than zero; costs cannot be negative. Maximum 100 lines."}
           </span>
           <div className="pager-buttons">
             <Button onClick={() => { setLines([emptyLine()]); setErrors({}); setFormError(null); }}>
