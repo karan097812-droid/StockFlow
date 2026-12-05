@@ -858,7 +858,7 @@ def list_movements(productId: int | None = None, type: str | None = None, q: str
                 "quantity": StockMovement.quantity_change, "reference": StockMovement.reference}
     column = sort_map.get(sort, StockMovement.created_at)
     column = column.desc() if dir == "desc" else column.asc()
-    if sort == "product":
+    if sort == "product" and not q:
         query = query.join(Product)
     rows = query.order_by(column, StockMovement.id.desc()).offset((page - 1) * pageSize).limit(pageSize).all()
     items = [{

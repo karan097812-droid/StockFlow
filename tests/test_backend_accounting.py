@@ -1334,6 +1334,124 @@ def test_movement_list_rejects_unknown_movement_type_instead_of_ignoring_filter(
         engine.dispose()
 
 
+def test_movement_list_product_sort_with_search_and_without_matches():
+    client, engine = make_client()
+    try:
+        for sku, name in (
+            ("MOVE-ZULU", "Match Zulu"),
+            ("MOVE-ALPHA", "Match Alpha"),
+        ):
+            product = client.post("/api/products", json={
+                "sku": sku,
+                "name": name,
+                "openingQuantity": 1,
+            })
+            assert product.status_code == 201
+
+        searched = client.get("/api/movements", params={
+            "q": "Match",
+            "sort": "product",
+            "dir": "asc",
+        })
+        assert searched.status_code == 200
+        searched_data = searched.json()["data"]
+        assert [row["productName"] for row in searched_data["items"]] == ["Match Alpha", "Match Zulu"]
+        assert searched_data["meta"]["total"] == 2
+
+        unsearched = client.get("/api/movements", params={
+            "sort": "product",
+            "dir": "asc",
+        })
+        assert unsearched.status_code == 200
+        assert [row["productName"] for row in unsearched.json()["data"]["items"]] == [
+            "Match Alpha",
+            "Match Zulu",
+        ]
+
+        no_matches = client.get("/api/movements", params={
+            "q": "no-such-product",
+            "sort": "product",
+        })
+        assert no_matches.status_code == 200
+        no_match_data = no_matches.json()["data"]
+        assert no_match_data["items"] == []
+        assert no_match_data["meta"]["total"] == 0
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_movement_list_filters_and_paginates_product_sorted_rows():
+    client, engine = make_client()
+    try:
+        product = client.post("/api/products", json={
+            "sku": "MOVE-FILTER-PAGE",
+            "name": "Movement filter pagination",
+        })
+        assert product.status_code == 201
+        product_id = product.json()["data"]["id"]
+
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        try:
+            session.add_all([
+                StockMovement(
+                    product_id=product_id,
+                    movement_type="PURCHASE",
+                    quantity_change=1,
+                    quantity_before=0,
+                    quantity_after=1,
+                    unit_cost=100,
+                    total_cost=100,
+                    reference="PURCHASE-ONE",
+                    created_at=datetime(2026, 11, 28, 12),
+                ),
+                StockMovement(
+                    product_id=product_id,
+                    movement_type="PURCHASE",
+                    quantity_change=2,
+                    quantity_before=1,
+                    quantity_after=3,
+                    unit_cost=100,
+                    total_cost=200,
+                    reference="PURCHASE-TWO",
+                    created_at=datetime(2026, 11, 29, 12),
+                ),
+                StockMovement(
+                    product_id=product_id,
+                    movement_type="SALE",
+                    quantity_change=-1,
+                    quantity_before=3,
+                    quantity_after=2,
+                    unit_cost=100,
+                    total_cost=100,
+                    reference="SALE-ONE",
+                    created_at=datetime(2026, 11, 30, 12),
+                ),
+            ])
+            session.commit()
+        finally:
+            session.close()
+
+        response = client.get("/api/movements", params={
+            "productId": product_id,
+            "type": "PURCHASE",
+            "from": "2026-11-28",
+            "to": "2026-11-30",
+            "sort": "product",
+            "dir": "asc",
+            "page": 2,
+            "pageSize": 1,
+        })
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["meta"] == {"page": 2, "pageSize": 1, "total": 2, "totalPages": 2}
+        assert len(data["items"]) == 1
+        assert data["items"][0]["reference"] == "PURCHASE-ONE"
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
 def test_purchase_and_sale_api_enforce_frontend_transaction_line_limit():
     client, engine = make_client()
     try:
