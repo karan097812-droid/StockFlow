@@ -11,7 +11,8 @@ from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
 
 from backend.database import Base, get_db
-from backend.main import MAX_BODY_BYTES, add_movement, app, weighted_average_cost
+from backend.inventory import add_movement, weighted_average_cost
+from backend.main import MAX_BODY_BYTES, app
 from backend.models import (
     Category,
     Product,
