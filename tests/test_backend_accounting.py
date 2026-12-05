@@ -3,13 +3,15 @@ import io
 from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
 
 from backend.database import Base, get_db
-from backend.main import MAX_BODY_BYTES, app
+from backend.main import MAX_BODY_BYTES, add_movement, app, weighted_average_cost
 from backend.models import (
     Category,
     Product,
@@ -109,6 +111,129 @@ def test_purchase_sale_and_signed_adjustment():
         })
         assert damaged.status_code == 201
         assert damaged.json()["data"]["quantityAfter"] == 187
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_add_movement_rejects_stale_quantity_update(tmp_path):
+    database_path = tmp_path / "movement-conflict.sqlite"
+    engine = create_engine(URL.create("sqlite", database=str(database_path)))
+    TestingSession = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        Base.metadata.create_all(engine)
+        with TestingSession.begin() as seed_session:
+            product = Product(
+                sku="STALE-MOVEMENT",
+                name="Stale movement",
+                current_quantity=10,
+                average_cost=100,
+            )
+            seed_session.add(product)
+        product_id = product.id
+
+        stale_session = TestingSession()
+        winning_session = TestingSession()
+        try:
+            stale_product = stale_session.get(Product, product_id)
+            winning_product = winning_session.get(Product, product_id)
+            assert stale_session is not winning_session
+            assert not isinstance(engine.pool, StaticPool)
+            stale_connection = stale_session.connection().connection.driver_connection
+            winning_connection = winning_session.connection().connection.driver_connection
+            assert stale_connection is not winning_connection
+            assert stale_product.current_quantity == 10
+
+            add_movement(winning_session, winning_product, "ADJUSTMENT", 5, 100)
+            winning_session.commit()
+            assert winning_session.get(Product, product_id).current_quantity == 15
+
+            with pytest.raises(HTTPException) as error:
+                add_movement(stale_session, stale_product, "ADJUSTMENT", 3, 100)
+            assert error.value.status_code == 409
+
+            with TestingSession() as verification_session:
+                stored_product = verification_session.get(Product, product_id)
+                movements = verification_session.scalars(select(StockMovement)).all()
+                assert stored_product.current_quantity == 15
+                assert len(movements) == 1
+                assert movements[0].quantity_change == 5
+                assert movements[0].quantity_before == 10
+                assert movements[0].quantity_after == 15
+        finally:
+            stale_session.close()
+            winning_session.close()
+    finally:
+        engine.dispose()
+
+
+def test_weighted_average_cost_rounds_exact_half_paisa_up():
+    numerator = (1 * 100) + (1 * 101)
+    denominator = 1 + 1
+    assert numerator % denominator == 1
+    assert weighted_average_cost(1, 100, 1, 101) == 101
+
+
+def test_sale_cost_of_goods_sold_stays_frozen_after_later_purchase():
+    client, engine = make_client()
+    try:
+        created_product = client.post("/api/products", json={
+            "sku": "FROZEN-COGS",
+            "name": "Frozen COGS",
+            "purchaseCost": "2.00",
+            "sellingPrice": "5.00",
+            "openingQuantity": 10,
+        })
+        assert created_product.status_code == 201
+        product_id = created_product.json()["data"]["id"]
+        initial_product = client.get(f"/api/products/{product_id}").json()["data"]["product"]
+        assert initial_product["averageCost"] == 200
+
+        sale = client.post("/api/sales", json={
+            "saleDate": "2026-11-28",
+            "items": [{"productId": product_id, "quantity": 2, "sellingPrice": "5.00"}],
+        })
+        assert sale.status_code == 201
+        sale_id = sale.json()["data"]["id"]
+        original_sale = client.get(f"/api/sales/{sale_id}")
+        assert original_sale.status_code == 200
+        original_data = original_sale.json()["data"]
+        original_item = original_data["items"][0]
+        original_values = {
+            "unitCostAtSale": original_item["unitCostAtSale"],
+            "lineCost": original_item["lineCost"],
+            "lineProfit": original_item["lineProfit"],
+            "totalCost": original_data["totalCost"],
+            "grossProfit": original_data["grossProfit"],
+        }
+        assert original_values == {
+            "unitCostAtSale": 200,
+            "lineCost": 400,
+            "lineProfit": 600,
+            "totalCost": 400,
+            "grossProfit": 600,
+        }
+
+        purchase = client.post("/api/purchases", json={
+            "purchaseDate": "2026-11-29",
+            "items": [{"productId": product_id, "quantity": 10, "unitCost": "8.00"}],
+        })
+        assert purchase.status_code == 201
+        current_product = client.get(f"/api/products/{product_id}").json()["data"]["product"]
+        assert current_product["averageCost"] == 533
+        assert current_product["averageCost"] != original_values["unitCostAtSale"]
+
+        retrieved_sale = client.get(f"/api/sales/{sale_id}")
+        assert retrieved_sale.status_code == 200
+        retrieved_data = retrieved_sale.json()["data"]
+        retrieved_item = retrieved_data["items"][0]
+        assert {
+            "unitCostAtSale": retrieved_item["unitCostAtSale"],
+            "lineCost": retrieved_item["lineCost"],
+            "lineProfit": retrieved_item["lineProfit"],
+            "totalCost": retrieved_data["totalCost"],
+            "grossProfit": retrieved_data["grossProfit"],
+        } == original_values
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
