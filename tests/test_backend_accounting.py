@@ -2,7 +2,8 @@ import csv
 import io
 from datetime import date, datetime, time, timedelta, timezone
 
-from sqlalchemy import create_engine
+import pytest
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
@@ -672,6 +673,86 @@ def test_demo_load_creates_missing_setting_and_does_not_duplicate_on_repeat():
         session = sessionmaker(bind=engine, expire_on_commit=False)()
         try:
             assert session.query(Setting).filter_by(key="demo_data").count() == 1
+            assert session.query(Category).count() == 6
+            assert session.query(Supplier).count() == 4
+            assert session.query(Product).count() == 18
+            assert session.query(StockMovement).count() == 18
+        finally:
+            session.close()
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("catalog_record", ["category", "supplier", "product"])
+def test_demo_load_rejects_nonempty_catalog_without_changes(catalog_record):
+    client, engine = make_client()
+    models = (Category, Supplier, Product, Purchase, PurchaseItem, Sale, SaleItem, StockMovement, Setting)
+    try:
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        try:
+            if catalog_record == "category":
+                session.add(Category(name="Stationery", description="Existing category"))
+            elif catalog_record == "supplier":
+                session.add(Supplier(name="Existing supplier", notes="Keep this supplier"))
+            else:
+                session.add(Product(sku="EXISTING-PRODUCT", name="Existing product"))
+            session.commit()
+        finally:
+            session.close()
+
+        def database_snapshot():
+            snapshot_session = sessionmaker(bind=engine, expire_on_commit=False)()
+            try:
+                return {
+                    model.__tablename__: [
+                        tuple(row)
+                        for row in snapshot_session.execute(
+                            select(*model.__table__.columns).order_by(*model.__table__.primary_key.columns)
+                        )
+                    ]
+                    for model in models
+                }
+            finally:
+                snapshot_session.close()
+
+        before = database_snapshot()
+        response = client.post("/api/demo", json={})
+
+        assert response.status_code == 409
+        assert response.json() == {
+            "ok": False,
+            "error": "Demo data can only be loaded into an empty database.",
+        }
+        assert database_snapshot() == before
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_demo_load_allows_existing_application_settings():
+    client, engine = make_client()
+    try:
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        try:
+            session.add_all([
+                Setting(key="shop_name", value="Existing shop"),
+                Setting(key="phone", value="555-0100"),
+            ])
+            session.commit()
+        finally:
+            session.close()
+
+        response = client.post("/api/demo", json={})
+
+        assert response.status_code == 201
+        assert response.json() == {"ok": True, "data": {"created": True}}
+        settings = client.get("/api/settings").json()["data"]
+        assert settings["shop_name"] == "Existing shop"
+        assert settings["phone"] == "555-0100"
+
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        try:
             assert session.query(Category).count() == 6
             assert session.query(Supplier).count() == 4
             assert session.query(Product).count() == 18

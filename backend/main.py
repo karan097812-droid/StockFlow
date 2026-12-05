@@ -983,7 +983,7 @@ def update_settings(payload: dict[str, Any], db: Session = Depends(get_db)):
 
 @app.post("/api/demo")
 def load_demo(db: Session = Depends(get_db)):
-    if db.query(Product).count():
+    if any(db.query(model.id).first() is not None for model in (Product, Category, Supplier)):
         bad("Demo data can only be loaded into an empty database.", 409)
     categories = [Category(name=name) for name in ("Stationery", "Electronics", "Clothing", "Groceries", "Office", "Hardware")]
     db.add_all(categories)
